@@ -7,6 +7,8 @@ from dotenv import load_dotenv
 import uuid
 import os
 import datetime
+from data_loader import load_and_chunk_pdf, embed_texts
+from vector_db import QdrantStorage
 
 load_dotenv()
 
@@ -24,9 +26,9 @@ inngest_client = inngest.Inngest(
     )
 )
 
-async def rag_ingest_pdf(ctx: inngest.Context, event: inngest.Event):
+async def rag_ingest_pdf(ctx: inngest.Context):
     return { "hello": "world"}
 
 app = FastAPI(title="Product Grad RAG App")
 
-inngest.fast_api.serve(app, inngest_client, functions=[])
+inngest.fast_api.serve(app, inngest_client, functions=[rag_ingest_pdf])
