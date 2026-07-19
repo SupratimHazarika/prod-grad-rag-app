@@ -7,9 +7,13 @@ import sys
 import uuid
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from dotenv import load_dotenv
 
-load_dotenv()
+load_dotenv(ROOT / ".env")
 
 from data_loader import load_and_chunk_pdf, embed_texts, EMBEDDING_DIM
 from vector_db import QdrantStorage
