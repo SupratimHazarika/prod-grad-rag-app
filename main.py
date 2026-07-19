@@ -15,10 +15,16 @@ from custom_types import RAGChunkAndSrc, RAGUpsertResult, RAGSearchResult, RAGQu
 
 load_dotenv()
 
+# Inngest Cloud needs INNGEST_SIGNING_KEY. For portfolio hosting we only need /ask,
+# so skip mounting Inngest unless we're in local dev or a signing key is provided.
+_inngest_signing_key = os.getenv("INNGEST_SIGNING_KEY")
+_inngest_dev = os.getenv("INNGEST_DEV", "1") == "1"
+_enable_inngest = _inngest_dev or bool(_inngest_signing_key)
+
 inngest_client = inngest.Inngest(
     app_id="rag-app",
     logger=logging.getLogger("uvicorn"),
-    is_production=os.getenv("INNGEST_DEV", "1") != "1",
+    is_production=bool(_inngest_signing_key) and not _inngest_dev,
     serializer=inngest.PydanticSerializer(),
 )
 
@@ -125,4 +131,5 @@ def ask(req: AskRequest):
     )
 
 
-inngest.fast_api.serve(app, inngest_client, functions=[rag_ingest_pdf, rag_query_pdf])
+if _enable_inngest:
+    inngest.fast_api.serve(app, inngest_client, functions=[rag_ingest_pdf, rag_query_pdf])
