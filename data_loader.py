@@ -1,79 +1,111 @@
 import os
-from typing import List
+from typing import List, Optional
 
-# from openai import OpenAI
-from huggingface_hub import InferenceClient
-from llama_index.readers.file import PDFReader
-from llama_index.core.node_parser import SentenceSplitter
-
+from openai import OpenAI
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# --- OpenAI (commented out: quota exceeded) ---
-# client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-# EMBEDDING_MODEL = "text-embedding-3-large"
-# EMBEDDING_DIM = 3072
-
-# --- Hugging Face Inference ---
-client = InferenceClient(api_key=os.getenv("HF_TOKEN"))
+# Same model and dimensionality as the vectors already stored in Qdrant.
+# Computed locally with FastEmbed (ONNX) so we do not call Hugging Face Inference.
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 EMBEDDING_DIM = 384
 
-splitter = SentenceSplitter(chunk_size=1000, chunk_overlap=200)
+# Groq retired llama-3.1-8b-instant for free/developer tiers on 2026-08-16.
+# Official replacement: openai/gpt-oss-20b (free-tier production model).
+DEFAULT_LLM_MODEL = "openai/gpt-oss-20b"
+DEFAULT_REASONING_EFFORT = "low"
+
+_embedder = None
+_splitter = None
+
 
 def load_and_chunk_pdf(file_path: str):
+    # Imported lazily so /ask does not pay LlamaIndex's import cost on a 512 MB instance.
+    from llama_index.readers.file import PDFReader
+    from llama_index.core.node_parser import SentenceSplitter
+
+    global _splitter
+    if _splitter is None:
+        _splitter = SentenceSplitter(chunk_size=1000, chunk_overlap=200)
+
     docs = PDFReader().load_data(file_path)
-    nodes = splitter.get_nodes_from_documents(docs)
+    nodes = _splitter.get_nodes_from_documents(docs)
     return [n.get_content() for n in nodes if n.get_content()]
 
-def _normalize_embedding(raw) -> List[float]:
-    """HF may return a sentence vector or token-level matrix; mean-pool if needed."""
-    # InferenceClient often returns a numpy array
-    if hasattr(raw, "tolist"):
-        raw = raw.tolist()
 
-    if raw is None or (isinstance(raw, list) and len(raw) == 0):
+def _fastembed_cache_dir() -> Optional[str]:
+    return os.getenv("FASTEMBED_CACHE_PATH") or None
+
+
+def _local_files_only() -> bool:
+    return os.getenv("FASTEMBED_LOCAL_FILES_ONLY", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def get_embedder():
+    """Lazy-load the ONNX MiniLM model once per process."""
+    global _embedder
+    if _embedder is None:
+        from fastembed import TextEmbedding
+
+        kwargs = {"model_name": EMBEDDING_MODEL}
+        cache_dir = _fastembed_cache_dir()
+        if cache_dir:
+            kwargs["cache_dir"] = cache_dir
+        if _local_files_only():
+            kwargs["local_files_only"] = True
+        _embedder = TextEmbedding(**kwargs)
+    return _embedder
+
+
+def embed_texts(chunks: List[str]) -> List[List[float]]:
+    """Embed texts with local MiniLM. Used for both ingest and query."""
+    if not chunks:
         return []
-    if isinstance(raw[0], (int, float)):
-        return [float(v) for v in raw]
-    # token embeddings -> mean pool
-    dim = len(raw[0])
-    summed = [0.0] * dim
-    for token_vec in raw:
-        for i, v in enumerate(token_vec):
-            summed[i] += float(v)
-    n = float(len(raw))
-    return [v / n for v in summed]
-
-def embed_texts(chunks: List[str]):
-    # OpenAI version:
-    # response = client.embeddings.create(
-    #     model=EMBEDDING_MODEL,
-    #     input=chunks,
-    # )
-    # return [r.embedding for r in response.data]
-
-    embeddings = []
-    for chunk in chunks:
-        raw = client.feature_extraction(chunk, model=EMBEDDING_MODEL)
-        embeddings.append(_normalize_embedding(raw))
-    return embeddings
+    vectors = []
+    for vec in get_embedder().embed(chunks):
+        values = vec.tolist() if hasattr(vec, "tolist") else list(vec)
+        if len(values) != EMBEDDING_DIM:
+            raise ValueError(
+                f"Expected {EMBEDDING_DIM}-dim embeddings from {EMBEDDING_MODEL}, "
+                f"got {len(values)}"
+            )
+        vectors.append([float(v) for v in values])
+    return vectors
 
 
-# Chat via Groq (stable free tier) — HF chat was too flaky
-# HF version (commented out):
-# LLM_PROVIDER = "featherless-ai"
-# LLM_MODEL = "mistralai/Mistral-7B-Instruct-v0.2"
-# llm_client = InferenceClient(provider=LLM_PROVIDER, api_key=os.getenv("HF_TOKEN"))
+def get_llm_model() -> str:
+    return os.getenv("GROQ_MODEL", DEFAULT_LLM_MODEL).strip() or DEFAULT_LLM_MODEL
 
-from openai import OpenAI
 
-LLM_MODEL = "llama-3.1-8b-instant"
-llm_client = OpenAI(
-    api_key=os.getenv("GROQ_API_KEY"),
-    base_url="https://api.groq.com/openai/v1",
-)
+def _reasoning_effort_for(model: str) -> Optional[str]:
+    """GPT-OSS models spend completion tokens on hidden reasoning unless told otherwise."""
+    configured = os.getenv("GROQ_REASONING_EFFORT")
+    if configured is not None:
+        value = configured.strip()
+        return value or None
+    if model.startswith("openai/gpt-oss"):
+        return DEFAULT_REASONING_EFFORT
+    return None
+
+
+_llm_client = None
+
+
+def get_llm_client() -> OpenAI:
+    """Create the Groq client on first use so imports do not require a key."""
+    global _llm_client
+    if _llm_client is None:
+        _llm_client = OpenAI(
+            api_key=os.getenv("GROQ_API_KEY"),
+            base_url="https://api.groq.com/openai/v1",
+        )
+    return _llm_client
 
 
 def generate_answer(question: str, contexts: List[str]) -> str:
@@ -82,22 +114,28 @@ def generate_answer(question: str, contexts: List[str]) -> str:
         return "I could not find relevant information in the indexed documents."
 
     context_block = "\n\n".join(f"[{i+1}] {c}" for i, c in enumerate(contexts))
-    system = (
+    # GPT-OSS follows instructions more reliably in the user turn than in a system prompt.
+    user = (
         "You are a helpful assistant. Answer ONLY using the provided context. "
-        "If the answer is not in the context, say you don't know. Be concise."
+        "If the answer is not in the context, say you don't know. Be concise.\n\n"
+        f"Context:\n{context_block}\n\nQuestion: {question}\n\nAnswer:"
     )
-    user = f"Context:\n{context_block}\n\nQuestion: {question}\n\nAnswer:"
+
+    model = get_llm_model()
+    request = {
+        "model": model,
+        "messages": [{"role": "user", "content": user}],
+        "max_tokens": 400,
+        "temperature": 0.2,
+    }
+    effort = _reasoning_effort_for(model)
+    if effort:
+        request["reasoning_effort"] = effort
+        # Keep the assistant content as the final answer only.
+        request["extra_body"] = {"include_reasoning": False}
 
     try:
-        completion = llm_client.chat.completions.create(
-            model=LLM_MODEL,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            max_tokens=400,
-            temperature=0.2,
-        )
+        completion = get_llm_client().chat.completions.create(**request)
         return (completion.choices[0].message.content or "").strip()
     except Exception:
         # If Groq is down, still return grounded retrieved text

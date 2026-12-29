@@ -3,15 +3,15 @@
 
 A production-style **Retrieval-Augmented Generation (RAG)** backend in Python. Upload PDFs, index them into a vector database, and ask questions in plain English. Answers are grounded **only** in your documents and come back with their sources.
 
-Built with **FastAPI**, **Qdrant**, **LlamaIndex**, **Hugging Face embeddings**, **Groq (Llama 3.1)** and **Inngest** for durable, step-based workflows. Dockerized and ready to deploy (e.g. Render).
+Built with **FastAPI**, **Qdrant**, **LlamaIndex**, **FastEmbed** (`all-MiniLM-L6-v2`), **Groq (`openai/gpt-oss-20b`)** and **Inngest** for durable, step-based workflows. Dockerized and ready to deploy (e.g. Render).
 
 ---
 
 ## Features
 
 - **PDF ingestion**: parses PDFs and splits them into overlapping chunks (1000 chars, 200 overlap) with LlamaIndex.
-- **Semantic search**: embeds chunks with `sentence-transformers/all-MiniLM-L6-v2` (384-dim) and stores them in Qdrant using cosine similarity.
-- **Grounded answers**: retrieves the top-k chunks and asks `llama-3.1-8b-instant` on Groq to answer *only* from that context; says "I don't know" otherwise.
+- **Semantic search**: embeds chunks locally with FastEmbed `sentence-transformers/all-MiniLM-L6-v2` (384-dim) and stores them in Qdrant using cosine similarity.
+- **Grounded answers**: retrieves the top-k chunks and asks `openai/gpt-oss-20b` on Groq to answer *only* from that context; says "I don't know" otherwise.
 - **Source attribution**: every answer returns the source documents it used.
 - **Graceful fallback**: if the LLM is unavailable, the API still returns the most relevant retrieved passages.
 - **Durable workflows**: ingest and query pipelines run as Inngest functions with retriable steps (`load-and-chunk` → `embed-and-upsert`, `embed-and-search` → `generate-answer`).
@@ -23,12 +23,12 @@ Built with **FastAPI**, **Qdrant**, **LlamaIndex**, **Hugging Face embeddings**,
 ```mermaid
 flowchart LR
     PDF[PDF file] --> L[Load & chunk<br/>LlamaIndex]
-    L --> E[Embed<br/>HF MiniLM-L6-v2]
+    L --> E[Embed<br/>FastEmbed MiniLM-L6-v2]
     E --> Q[(Qdrant<br/>vector DB)]
     U[User question] --> A[FastAPI /ask]
     A --> E2[Embed question]
     E2 --> Q
-    Q -->|top-k chunks| G[Groq LLM<br/>Llama 3.1 8B]
+    Q -->|top-k chunks| G[Groq LLM<br/>GPT-OSS 20B]
     G --> R[Answer + sources]
 ```
 
@@ -38,9 +38,9 @@ flowchart LR
 |---|---|
 | API | FastAPI, Uvicorn, Pydantic |
 | Parsing & chunking | LlamaIndex (`PDFReader`, `SentenceSplitter`) |
-| Embeddings | Hugging Face Inference (`all-MiniLM-L6-v2`) |
+| Embeddings | FastEmbed ONNX (`all-MiniLM-L6-v2`, local, 384-dim) |
 | Vector store | Qdrant (local Docker or Qdrant Cloud) |
-| LLM | Groq, `llama-3.1-8b-instant` (OpenAI-compatible client) |
+| LLM | Groq, `openai/gpt-oss-20b` (OpenAI-compatible client) |
 | Workflows | Inngest |
 | Packaging | uv, Docker, Python 3.11 |
 
@@ -53,6 +53,7 @@ flowchart LR
 ├── custom_types.py      # Pydantic models for pipeline inputs/outputs
 ├── scripts/
 │   └── ingest_pdf.py    # One-shot CLI to ingest a PDF into Qdrant
+├── tests/               # Embedding dimension and Groq model selection tests
 ├── Dockerfile
 ├── pyproject.toml / uv.lock
 └── .env.example
@@ -63,15 +64,17 @@ flowchart LR
 ### 1. Prerequisites
 - Python 3.11+ and [uv](https://docs.astral.sh/uv/)
 - Docker (for local Qdrant)
-- A Hugging Face token and a Groq API key
+- A Groq API key
 
 ### 2. Install
 ```bash
 git clone https://github.com/SupratimHazarika/prod-grad-rag-app.git
 cd prod-grad-rag-app
 uv sync
-cp .env.example .env   # then fill in HF_TOKEN and GROQ_API_KEY
+cp .env.example .env   # then fill in GROQ_API_KEY
 ```
+
+The first local embedding call downloads the MiniLM ONNX model (~90 MB) into the FastEmbed cache.
 
 ### 3. Start Qdrant
 ```bash
@@ -104,6 +107,12 @@ Example response:
 }
 ```
 
+### 7. Tests
+```bash
+uv sync --group dev
+uv run pytest
+```
+
 ## API
 
 | Method | Endpoint | Description |
@@ -117,13 +126,18 @@ Inngest events (when enabled): `rag/ingest_pdf` with `{ pdf_path, source_id? }` 
 
 | Variable | Purpose |
 |---|---|
-| `HF_TOKEN` | Hugging Face token for embeddings |
 | `GROQ_API_KEY` | Groq key for LLM answers |
+| `GROQ_MODEL` | Groq chat model (default `openai/gpt-oss-20b`) |
+| `GROQ_REASONING_EFFORT` | GPT-OSS reasoning budget: `low` (default), `medium`, or `high` |
 | `QDRANT_URL` | Qdrant URL (default `http://localhost:6333`) |
 | `QDRANT_API_KEY` | Needed for Qdrant Cloud |
+| `FASTEMBED_CACHE_PATH` | Directory for the local ONNX embedding model |
+| `FASTEMBED_LOCAL_FILES_ONLY` | Set to `1` to load the cached model without downloading (Docker default) |
 | `CORS_ORIGINS` | Comma-separated browser origins allowed to call `/ask` |
 | `INNGEST_DEV` | `1` for local Inngest dev server, `0` in production |
 | `INNGEST_SIGNING_KEY` | Enables Inngest Cloud in production |
+
+`HF_TOKEN` is no longer required. Embeddings run locally and do not call the Hugging Face Inference API.
 
 ## Deployment
 
@@ -132,12 +146,15 @@ docker build -t rag-app .
 docker run -p 8000:8000 --env-file .env rag-app
 ```
 
-The image respects `$PORT`, so it runs as-is on Render and similar hosts. Point `QDRANT_URL` at Qdrant Cloud and ingest documents with `scripts/ingest_pdf.py`.
+The image respects `$PORT`, so it runs as-is on Render and similar hosts. The Docker build pre-downloads the MiniLM ONNX model into `/app/.cache/fastembed`. Point `QDRANT_URL` at Qdrant Cloud and ingest documents with `scripts/ingest_pdf.py`.
+
+Existing Qdrant collections stay compatible: same collection name (`docs`), same model, 384 dimensions, and cosine distance. No re-ingest is required.
 
 ## Design notes
 
-- Started on OpenAI embeddings (`text-embedding-3-large`); switched to Hugging Face MiniLM for a free, lightweight 384-dim setup.
-- Moved answer generation from Hugging Face chat to Groq for more reliable, low-latency responses.
+- Started on OpenAI embeddings (`text-embedding-3-large`); switched to MiniLM for a free, lightweight 384-dim setup.
+- Hugging Face Inference embeddings were replaced with local FastEmbed after free inference credits ran out. Query and ingest share `embed_texts()`.
+- Moved answer generation from Hugging Face chat to Groq. After Groq retired Llama 3.1 8B Instant on the free tier, the default model is `openai/gpt-oss-20b` with `reasoning_effort=low`.
 - Inngest is only mounted in dev or when a signing key is present, so a simple deploy needs just `/ask`.
 
 ## Roadmap
